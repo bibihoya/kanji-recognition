@@ -3,6 +3,7 @@ package ocr
 import (
 	"fmt"
 	"image"
+	"image/color"
 	_ "image/jpeg"
 	"image/png"
 	"math"
@@ -171,11 +172,31 @@ func (e *OCREngine) detect() ([]detectBox, error) {
 	}
 
 	output := e.detOutput.GetData()
-	fmt.Printf("DEBUG: длина выходных данных детекции: %d\n", len(output))
 
+	// === ДЕБАГМАСКА: Сохраняем то, что реально увидела модель детекции ===
+	detMaskImg := image.NewGray(image.Rect(0, 0, 640, 640))
+	for y := 0; y < 640; y++ {
+		for x := 0; x < 640; x++ {
+			val := output[y*640+x]
+			// Переводим float32 [0, 1] в байты [0, 255]
+			if val < 0 {
+				val = 0
+			}
+			if val > 1 {
+				val = 1
+			}
+			detMaskImg.SetGray(x, y, color.Gray{Y: uint8(val * 255.0)})
+		}
+	}
+	// Используем уже готовую у тебя функцию (только приведем тип к image.Gray если нужно,
+	// или сделай обертку над функцией сохранения)
+	// Сделаем быстрое сохранение:
+	fDebug, _ := os.Create("debug_det_mask.png")
+	png.Encode(fDebug, detMaskImg)
+	fDebug.Close()
 	// output — это маска 640x640
 	// Находим bounding box для всех пикселей с уверенностью > threshold
-	threshold := float32(0.1)
+	threshold := float32(0.05)
 	minX, minY := 640, 640
 	maxX, maxY := 0, 0
 
@@ -217,84 +238,109 @@ func (e *OCREngine) detect() ([]detectBox, error) {
 }
 
 // preprocessRec подготавливает фрагмент для распознавания
+// preprocessRec подготавливает фрагмент для распознавания
+// preprocessRec подготавливает фрагмент для распознавания
 func (e *OCREngine) preprocessRec(img image.Image, box detectBox) error {
-	// 1. Вырезаем область текста из исходного изображения
-	// Используем SubImage для получения прямоугольника с текстом
-	cropped := img.(interface {
-		SubImage(r image.Rectangle) image.Image
-	}).SubImage(image.Rect(box.X, box.Y, box.X+box.W, box.Y+box.H))
+	srcW, srcH := box.W, box.H
+	if srcW <= 0 || srcH <= 0 {
+		return fmt.Errorf("invalid box size: %dx%d", srcW, srcH)
+	}
 
-	// 2. Масштабируем фрагмент с сохранением пропорций, чтобы высота стала 48 пикселей
-	//    Ширина вычисляется пропорционально
-	bounds := cropped.Bounds()
-	srcW, srcH := bounds.Dx(), bounds.Dy()
-	scale := 48.0 / float64(srcH) // коэфф. масштабирования по высоте
+	// 1. Вырезаем фрагмент из оригинального изображения
+	// (Используем твой или мой более ранний код прямого чтения пикселей,
+	// но сначала создадим промежуточный вырезанный кадр)
+	subImg := image.NewRGBA(image.Rect(0, 0, srcW, srcH))
+	for y := 0; y < srcH; y++ {
+		for x := 0; x < srcW; x++ {
+			subImg.Set(x, y, img.At(box.X+x, box.Y+y))
+		}
+	}
+
+	// 2. АВТОПОВОРОТ ДЛЯ ВЕРТИКАЛЬНОГО ТЕКСТА
+	// Если высота больше ширины (с небольшим запасом, например H > W * 1.2),
+	// разворачиваем картинку на 90 градусов по часовой стрелке.
+	var preparedImg image.Image = subImg
+	if srcH > int(float64(srcW)*1.2) {
+		fmt.Println("DEBUG REC: Обнаружен вертикальный текст! Поворачиваю на 90°...")
+		rotated := image.NewRGBA(image.Rect(0, 0, srcH, srcW)) // меняем W и H местами
+		for y := 0; y < srcH; y++ {
+			for x := 0; x < srcW; x++ {
+				// Поворот на 90 градусов по часовой стрелке:
+				rotated.Set(srcH-1-y, x, subImg.At(x, y))
+			}
+		}
+		preparedImg = rotated
+		// Меняем локальные размеры местами для последующего масштабирования
+		srcW, srcH = srcH, srcW
+	}
+
+	// 3. Дальше идет стандартный процесс масштабирования к 48x320
+	scale := 48.0 / float64(srcH)
 	newW := int(float64(srcW) * scale)
 	newH := 48
 
-	// На всякий случай ограничиваем ширину, если она получилась больше 320
 	if newW > 320 {
 		scale = 320.0 / float64(srcW)
 		newW = 320
 		newH = int(float64(srcH) * scale)
 	}
-
-	// Округляем ширину до числа, кратного 4 (требование модели)
 	newW = (newW + 3) / 4 * 4
 
-	// 3. Создаём холст 320x48, заполненный чёрным цветом (значение 0)
 	canvas := image.NewRGBA(image.Rect(0, 0, 320, 48))
 
-	// 4. Размещаем отмасштабированное изображение по центру холста
-	//    Вычисляем отступы слева и сверху, чтобы картинка оказалась в центре
-	offX := (320 - newW) / 2
-	offY := (48 - newH) / 2
-
-	// 5. Копируем пиксели из отмасштабированного изображения на холст
-	//    Для этого просто перебираем координаты целевого изображения
-	//    и вычисляем соответствующий пиксель исходного фрагмента
-	for y := 0; y < newH; y++ {
-		for x := 0; x < newW; x++ {
-			// Находим координаты в исходном фрагменте (обратное масштабирование)
-			srcX := int(float64(x) / scale)
-			srcY := int(float64(y) / scale)
-			// Устанавливаем пиксель на холсте со смещением
-			canvas.Set(offX+x, offY+y, cropped.At(bounds.Min.X+srcX, bounds.Min.Y+srcY))
+	// Заполняем canvas белым или черным фоном (в зависимости от модели,
+	// попробуй сначала черный (0), если дебажная картинка распознавания в оригинале на черном)
+	// PP-OCR Rec обычно обучается на белом фоне текста, давай заполним белым:
+	for y := 0; y < 48; y++ {
+		for x := 0; x < 320; x++ {
+			canvas.Set(x, y, color.RGBA{255, 255, 255, 255})
 		}
 	}
 
-	// 6. Заполняем входной тензор для модели распознавания
-	//    Формат: BGR (каналы в порядке 2,1,0), нормализация в [0, 1]
+	offX := (320 - newW) / 2
+	offY := (48 - newH) / 2
+
+	for y := 0; y < newH; y++ {
+		for x := 0; x < newW; x++ {
+			sx := int(float64(x) / scale)
+			sy := int(float64(y) / scale)
+			if sx >= srcW {
+				sx = srcW - 1
+			}
+			if sy >= srcH {
+				sy = srcH - 1
+			}
+			canvas.Set(offX+x, offY+y, preparedImg.At(sx, sy))
+		}
+	}
+
+	// 4. Пакуем в тензор (с твоей текущей нормализацией)
 	data := e.recInput.GetData()
 	idx := 0
-	channels := []int{2, 1, 0} // B, G, R
+	channels := []int{0, 1, 2} // RGB
+
+	// Используем нормализацию PP-OCR Rec [-1, 1]: (v - 0.5)/0.5
 	for _, c := range channels {
 		for y := 0; y < 48; y++ {
 			for x := 0; x < 320; x++ {
 				r, g, b, _ := canvas.At(x, y).RGBA()
 				var val float32
 				switch c {
-				case 0: // Blue
-					val = float32(b>>8) / 255.0
-				case 1: // Green
-					val = float32(g>>8) / 255.0
-				case 2: // Red
+				case 0:
 					val = float32(r>>8) / 255.0
+				case 1:
+					val = float32(g>>8) / 255.0
+				case 2:
+					val = float32(b>>8) / 255.0
 				}
-				data[idx] = val
+				data[idx] = (val - 0.5) / 0.5
 				idx++
 			}
 		}
 	}
 
-	// Отладочная информация (оставим на время)
-	fmt.Printf("DEBUG REC: src=%dx%d -> scaled=%dx%d, offset=(%d,%d)\n",
-		srcW, srcH, newW, newH, offX, offY)
-
-	// Сохраняем холст как изображение для визуальной проверки (можно закомментировать после отладки)
-	if err := saveImage(canvas, "debug_rec_input.png"); err != nil {
-		fmt.Printf("WARN: не удалось сохранить debug-изображение: %v\n", err)
-	}
+	// Сохраняем для визуального контроля
+	saveImage(canvas, "debug_rec_input.png")
 
 	return nil
 }
@@ -426,18 +472,35 @@ func (e *OCREngine) Close() {
 
 // transformBox переводит координаты из пространства детекции (640x640)
 // в координаты исходного изображения.
+// transformBox переводит координаты из пространства детекции (640x640)
+// в координаты исходного изображения и добавляет безопасный отступ.
 func (e *OCREngine) transformBox(box detectBox) detectBox {
-	// Снимаем центрирование и масштабирование
+	// 1. Снимаем центрирование и масштабирование
 	x := int((float64(box.X) - float64(e.detOffX)) / e.detScale)
 	y := int((float64(box.Y) - float64(e.detOffY)) / e.detScale)
 	w := int(float64(box.W) / e.detScale)
 	h := int(float64(box.H) / e.detScale)
 
-	// Ограничиваем размерами исходного изображения
+	// 2. ДОБАВЛЯЕМ PADDING (Безопасный отступ во все стороны)
+	// Для иероглифов очень важно, чтобы штрихи не касались краев тензора.
+	// Возьмем 10% от высоты бокса в качестве динамического отступа, но не менее 4 пикселей.
+	padding := int(float64(h) * 0.10)
+	if padding < 4 {
+		padding = 4
+	}
+
+	x -= padding
+	y -= padding
+	w += padding * 2
+	h += padding * 2
+
+	// 3. Ограничиваем размерами исходного изображения (защита от вылета за границы)
 	if x < 0 {
+		w += x // уменьшаем ширину на величину вылета, чтобы maxX не сдвинулся
 		x = 0
 	}
 	if y < 0 {
+		h += y // уменьшаем высоту на величину вылета
 		y = 0
 	}
 	if x+w > e.srcWidth {
